@@ -53,6 +53,19 @@ describe('utils', function (){
       }
       assert.equal(utils.isFormData(new FormData()), true);
     });
+
+    it('should not treat plain objects as FormData when Object.prototype is polluted (GHSA-6chq-wfr3-2hj9)', () => {
+      const toStringTagSym = Symbol.toStringTag;
+      Object.prototype[toStringTagSym] = 'FormData';
+      Object.prototype.append = () => {};
+      try {
+        assert.equal(utils.isFormData({userId: 42}), false);
+        assert.equal(utils.isFormData(Object.create(null)), false);
+      } finally {
+        delete Object.prototype.append;
+        delete Object.prototype[toStringTagSym];
+      }
+    });
   });
 
   describe('toJSON', function (){
