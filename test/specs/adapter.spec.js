@@ -94,4 +94,20 @@ describe('adapter', function () {
       done();
     });
   });
+
+  it('should sanitize request headers containing CRLF characters', async function () {
+    const responsePromise = axios('/foo', {
+      headers: {
+        'x-test': '\tok\r\nInjected: yes '
+      }
+    });
+
+    const request = await getAjaxRequest();
+
+    expect(request.requestHeaders['x-test']).toBe('okInjected: yes');
+    expect(request.requestHeaders.Injected).toBeUndefined();
+
+    request.respondWith({status: 200});
+    await responsePromise;
+  });
 });

@@ -226,6 +226,67 @@ describe('supports http with nodejs', function () {
     });
   });
 
+  it('should sanitize request headers containing CRLF characters', async function () {
+    server = await startHTTPServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({
+        xTest: req.headers['x-test'],
+        injected: req.headers.injected === undefined ? null : req.headers.injected
+      }));
+    }, {port: 4444});
+
+    const {data} = await axios.get(`http://localhost:${server.address().port}/`, {
+      headers: {
+        'x-test': '\tok\r\nInjected: yes '
+      }
+    });
+
+    assert.strictEqual(data.xTest, 'okInjected: yes');
+    assert.strictEqual(data.injected, null);
+  });
+
+  it('should allow request interceptors to encode Unicode header values before Node sends them', async function () {
+    server = await startHTTPServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({
+        oprtName: req.headers.oprtname
+      }));
+    }, {port: 4444});
+
+    const instance = axios.create({proxy: false});
+
+    instance.interceptors.request.use((config) => {
+      config.headers.oprtName = encodeURIComponent(config.headers.oprtName);
+      return config;
+    });
+
+    const {data} = await instance.get(`http://localhost:${server.address().port}/`, {
+      headers: {
+        oprtName: '请求用户'
+      }
+    });
+
+    assert.strictEqual(data.oprtName, encodeURIComponent('请求用户'));
+  });
+
+  it('should sanitize unencoded Unicode request headers before passing them to Node', async function () {
+    server = await startHTTPServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({
+        xTest: req.headers['x-test']
+      }));
+    }, {port: 4444});
+
+    const {data} = await axios.get(`http://localhost:${server.address().port}/`, {
+      proxy: false,
+      headers: {
+        'x-test': '请求用户'
+      }
+    });
+
+    assert.strictEqual(data.xTest, '');
+  });
+
   it('should parse the timeout property', function (done) {
 
     server = http.createServer(function (req, res) {

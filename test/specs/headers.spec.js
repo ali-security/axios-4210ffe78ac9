@@ -44,6 +44,44 @@ describe('headers', function () {
     });
   });
 
+  it('should allow request interceptors to encode Unicode header values before XHR sends them', async function () {
+    const instance = axios.create({adapter: 'xhr'});
+
+    instance.interceptors.request.use((config) => {
+      config.headers.oprtName = encodeURIComponent(config.headers.oprtName);
+      return config;
+    });
+
+    const promise = instance.get('/foo', {
+      headers: {
+        oprtName: '请求用户'
+      }
+    });
+
+    const request = await getAjaxRequest();
+
+    expect(request.requestHeaders.oprtName).toBe(encodeURIComponent('请求用户'));
+
+    request.respondWith({status: 200});
+    await promise;
+  });
+
+  it('should sanitize unencoded Unicode headers before passing them to XHR', async function () {
+    const promise = axios.get('/foo', {
+      adapter: 'xhr',
+      headers: {
+        oprtName: '请求用户'
+      }
+    });
+
+    const request = await getAjaxRequest();
+
+    expect(request.requestHeaders.oprtName).toBe('');
+
+    request.respondWith({status: 200});
+    await promise;
+  });
+
   it('should respect common Content-Type header', function () {
     const instance = axios.create();
 
