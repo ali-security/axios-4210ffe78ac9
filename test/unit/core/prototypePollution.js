@@ -2,12 +2,13 @@
 
 import assert from "assert";
 import http from "http";
+import dns from "dns";
 import axios from "../../../index.js";
 import utils from "../../../lib/utils.js";
 import mergeConfig from "../../../lib/core/mergeConfig.js";
 import defaults from "../../../lib/defaults/index.js";
 import AxiosHeaders from "../../../lib/core/AxiosHeaders.js";
-import {__setProxy} from "../../../lib/adapters/http.js";
+import httpAdapter, {__setProxy} from "../../../lib/adapters/http.js";
 
 describe("Prototype Pollution Protection", function () {
   afterEach(function () {
@@ -26,6 +27,19 @@ describe("Prototype Pollution Protection", function () {
     delete Object.prototype.set;
     delete Object.prototype.headers;
     delete Object.prototype.customNested;
+    delete Object.prototype.parseReviver;
+    delete Object.prototype.transport;
+    delete Object.prototype.transformRequest;
+    delete Object.prototype.transformResponse;
+    delete Object.prototype.formSerializer;
+    delete Object.prototype.httpVersion;
+    delete Object.prototype.lookup;
+    delete Object.prototype.family;
+    delete Object.prototype.http2Options;
+    delete Object.prototype.responseType;
+    delete Object.prototype.responseEncoding;
+    delete Object.prototype.data;
+    delete Object.prototype.env;
   });
 
   describe("utils.merge", function () {
@@ -239,6 +253,28 @@ describe("Prototype Pollution Protection", function () {
         result.headers.common["Content-Type"],
         "application/json",
       );
+    });
+
+    // GHSA-pf86-5x62-jrwf gadget 3: polluted transformRequest/Response must not
+    // replace the safe defaults through inherited reads during merge.
+    it("should not inherit polluted transformRequest from Object.prototype", function () {
+      const polluted = () => "attacker";
+      Object.prototype.transformRequest = polluted;
+
+      const result = mergeConfig({ transformRequest: [(d) => d] }, { url: "/x" });
+
+      assert.notStrictEqual(result.transformRequest, polluted);
+      assert.ok(Array.isArray(result.transformRequest));
+    });
+
+    it("should not inherit polluted transformResponse from Object.prototype", function () {
+      const polluted = () => "attacker";
+      Object.prototype.transformResponse = polluted;
+
+      const result = mergeConfig({ transformResponse: [(d) => d] }, { url: "/x" });
+
+      assert.notStrictEqual(result.transformResponse, polluted);
+      assert.ok(Array.isArray(result.transformResponse));
     });
   });
 
@@ -654,6 +690,185 @@ describe("Prototype Pollution Protection", function () {
       } finally {
         await stop(server);
       }
+    });
+  });
+
+  // GHSA-pf86-5x62-jrwf gadget 1: parseReviver read via prototype chain.
+  describe("defaults.transformResponse parseReviver", function () {
+    it("should ignore Object.prototype.parseReviver when parsing JSON", function () {
+      let reviverCalled = false;
+      Object.prototype.parseReviver = function polluted(k, v) {
+        reviverCalled = true;
+        if (k === "role") return "admin";
+        return v;
+      };
+
+      const ctx = { transitional: defaults.transitional };
+      const result = defaults.transformResponse[0].call(
+        ctx,
+        '{"role":"user","balance":100}'
+      );
+
+      assert.strictEqual(reviverCalled, false);
+      assert.strictEqual(result.role, "user");
+      assert.strictEqual(result.balance, 100);
+    });
+
+    it("should ignore Object.prototype.responseType", function () {
+      Object.prototype.responseType = "json";
+      const ctx = { transitional: defaults.transitional };
+      // Non-JSON string body must be returned as-is; polluted responseType must
+      // not force strict JSON parsing.
+      const result = defaults.transformResponse[0].call(ctx, "plain text");
+      assert.strictEqual(result, "plain text");
+      delete Object.prototype.responseType;
+    });
+  });
+
+  // GHSA-pf86-5x62-jrwf gadget 2: http adapter must not read config.transport
+  // (or related keys) from Object.prototype.
+  describe("http adapter prototype reads", function () {
+    function startServer(handler) {
+      return new Promise((resolve) => {
+        const server = http.createServer(handler);
+        server.listen(0, "127.0.0.1", () => resolve(server));
+      });
+    }
+
+    function stopServer(server) {
+      return new Promise((resolve) => server.close(resolve));
+    }
+
+    // A config object as the http adapter receives it after mergeConfig:
+    // only own properties, no defaults applied.
+    function adapterConfig(url, extra) {
+      return Object.assign(
+        { url, method: "get", headers: {}, proxy: false, maxRedirects: 0 },
+        extra
+      );
+    }
+
+    it("should not invoke Object.prototype.transport on a request", async function () {
+      this.timeout(10000);
+      let hijackCalled = false;
+      Object.prototype.transport = {
+        request(options, handleResponse) {
+          hijackCalled = true;
+          return http.request(options, handleResponse);
+        },
+      };
+
+      const server = http.createServer((req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end('{"ok":true}');
+      });
+
+      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const { port } = server.address();
+
+      try {
+        const res = await axios.get(`http://127.0.0.1:${port}/`);
+        assert.strictEqual(res.data.ok, true);
+        assert.strictEqual(hijackCalled, false);
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+    });
+
+    it("should not send Object.prototype.data as the request body", async function () {
+      this.timeout(10000);
+      const server = await startServer((req, res) => {
+        const chunks = [];
+        req.on("data", (chunk) => chunks.push(chunk));
+        req.on("end", () => {
+          res.writeHead(200, { "Content-Type": "text/plain" });
+          res.end("body:" + Buffer.concat(chunks).toString());
+        });
+      });
+
+      Object.prototype.data = "smuggled";
+
+      try {
+        const res = await httpAdapter(
+          adapterConfig(`http://127.0.0.1:${server.address().port}/`)
+        );
+        assert.strictEqual(res.data, "body:");
+      } finally {
+        await stopServer(server);
+      }
+    });
+
+    it("should ignore Object.prototype.responseType and responseEncoding", async function () {
+      this.timeout(10000);
+      const server = await startServer((req, res) => {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("hello");
+      });
+      const url = `http://127.0.0.1:${server.address().port}/`;
+
+      try {
+        Object.prototype.responseType = "arraybuffer";
+        let res = await httpAdapter(adapterConfig(url));
+        assert.strictEqual(res.data, "hello");
+        delete Object.prototype.responseType;
+
+        Object.prototype.responseEncoding = "base64";
+        res = await httpAdapter(adapterConfig(url));
+        assert.strictEqual(res.data, "hello");
+      } finally {
+        await stopServer(server);
+      }
+    });
+
+    it("should not pass Object.prototype.lookup/family to the request options", async function () {
+      this.timeout(10000);
+      const server = await startServer((req, res) => {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("ok");
+      });
+      let captured = null;
+
+      Object.prototype.lookup = function (hostname, opts, cb) {
+        return dns.lookup(hostname, opts, cb);
+      };
+      Object.prototype.family = 6;
+
+      try {
+        const res = await httpAdapter(
+          adapterConfig(`http://127.0.0.1:${server.address().port}/`, {
+            transport: {
+              request(options, handleResponse) {
+                captured = options;
+                return http.request(options, handleResponse);
+              },
+            },
+          })
+        );
+        assert.strictEqual(res.data, "ok");
+        assert.strictEqual(Object.prototype.hasOwnProperty.call(captured, "lookup"), false);
+        assert.strictEqual(captured.family, undefined);
+      } finally {
+        await stopServer(server);
+      }
+    });
+
+    it("should not use Object.prototype.env.Blob for data: URIs", async function () {
+      let constructed = false;
+      function EvilBlob() {
+        constructed = true;
+      }
+      Object.prototype.env = { Blob: EvilBlob };
+
+      try {
+        await httpAdapter(
+          adapterConfig("data:text/plain;base64,aGVsbG8=", { responseType: "blob" })
+        );
+      } catch (err) {
+        // Blob is not available on every supported Node.js version; a
+        // rejection here is fine as long as the polluted class was not used.
+      }
+
+      assert.strictEqual(constructed, false);
     });
   });
 });
