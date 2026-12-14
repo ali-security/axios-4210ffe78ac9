@@ -719,6 +719,32 @@ describe("Prototype Pollution Protection", function () {
         await stop(server);
       }
     });
+
+    // Header injection via the per-method header bucket: a polluted
+    // Object.prototype.options would otherwise be read as `headers.options`
+    // and merged into every OPTIONS request.
+    it('polluted Object.prototype.options must not inject headers into outgoing OPTIONS requests', async function () {
+      this.timeout(10000);
+      const server = await startServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ method: req.method, headers: req.headers }));
+      });
+
+      try {
+        Object.prototype.options = { 'X-Injected': 'evil' };
+
+        const { port } = server.address();
+        const res = await axios.options(`http://127.0.0.1:${port}/`);
+
+        assert.strictEqual(res.status, 200);
+        assert.strictEqual(res.data.method, 'OPTIONS');
+        assert.strictEqual(res.data.headers['x-injected'], undefined, 'polluted options header must not be sent');
+        assert.strictEqual(Object.prototype.hasOwnProperty.call(res.data.headers, 'options'), false);
+      } finally {
+        delete Object.prototype.options;
+        await stop(server);
+      }
+    });
   });
 
   // GHSA-pf86-5x62-jrwf gadget 1: parseReviver read via prototype chain.
