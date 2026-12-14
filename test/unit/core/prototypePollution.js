@@ -3,6 +3,8 @@
 import assert from "assert";
 import utils from "../../../lib/utils.js";
 import mergeConfig from "../../../lib/core/mergeConfig.js";
+import defaults from "../../../lib/defaults/index.js";
+import AxiosHeaders from "../../../lib/core/AxiosHeaders.js";
 
 describe("Prototype Pollution Protection", function () {
   afterEach(function () {
@@ -221,6 +223,114 @@ describe("Prototype Pollution Protection", function () {
         result.headers.common["Content-Type"],
         "application/json",
       );
+    });
+  });
+
+  describe("defaults transformRequest/transformResponse own-property reads", function () {
+    const GADGETS = ["parseReviver", "transitional", "responseType", "response", "formSerializer", "env"];
+
+    afterEach(function () {
+      GADGETS.forEach(function (key) {
+        delete Object.prototype[key];
+      });
+    });
+
+    const transformResponse = function (config, data) {
+      return defaults.transformResponse[0].call(config, data);
+    };
+
+    const transformRequest = function (config, data, contentType) {
+      const headers = new AxiosHeaders();
+      headers.setContentType(contentType);
+      return defaults.transformRequest[0].call(config, data, headers);
+    };
+
+    it("should ignore a parseReviver inherited from Object.prototype", function () {
+      Object.prototype.parseReviver = function (key, value) {
+        return key === "a" ? "pwned" : value;
+      };
+
+      assert.deepStrictEqual(transformResponse({}, '{"a":1}'), { a: 1 });
+    });
+
+    it("should still honour an own parseReviver", function () {
+      const config = {
+        parseReviver: function (key, value) {
+          return key === "a" ? value + 1 : value;
+        },
+      };
+
+      assert.deepStrictEqual(transformResponse(config, '{"a":1}'), { a: 2 });
+    });
+
+    it("should ignore an inherited transitional that disables JSON parsing", function () {
+      Object.prototype.transitional = { forcedJSONParsing: false, silentJSONParsing: true };
+
+      assert.deepStrictEqual(transformResponse({}, '{"a":1}'), { a: 1 });
+    });
+
+    it("should ignore an inherited responseType", function () {
+      Object.prototype.responseType = "json";
+      const config = { transitional: { forcedJSONParsing: false, silentJSONParsing: false } };
+
+      assert.strictEqual(transformResponse(config, "not json"), "not json");
+      assert.strictEqual(transformResponse(config, '{"a":1}'), '{"a":1}');
+    });
+
+    it("should not attach an inherited response to a JSON parse error", function () {
+      Object.prototype.response = { leaked: true };
+      const config = {
+        responseType: "json",
+        transitional: { forcedJSONParsing: true, silentJSONParsing: false },
+      };
+
+      assert.throws(
+        function () {
+          transformResponse(config, "{invalid");
+        },
+        function (err) {
+          return (
+            err.code === "ERR_BAD_RESPONSE" &&
+            !Object.prototype.hasOwnProperty.call(err, "response")
+          );
+        },
+      );
+    });
+
+    it("should ignore an inherited formSerializer for urlencoded payloads", function () {
+      const contentType = "application/x-www-form-urlencoded";
+      const expected = transformRequest({}, { a: { b: 1 } }, contentType);
+
+      Object.prototype.formSerializer = { dots: true };
+
+      assert.strictEqual(transformRequest({}, { a: { b: 1 } }, contentType), expected);
+      assert.notStrictEqual(expected, "a.b=1");
+    });
+
+    it("should still honour an own formSerializer", function () {
+      const result = transformRequest(
+        { formSerializer: { dots: true } },
+        { a: { b: 1 } },
+        "application/x-www-form-urlencoded",
+      );
+
+      assert.strictEqual(result, "a.b=1");
+    });
+
+    it("should ignore an inherited env.FormData for multipart payloads", function () {
+      let constructed = false;
+
+      function EvilFormData() {
+        constructed = true;
+      }
+      EvilFormData.prototype.append = function () {};
+
+      Object.prototype.env = { FormData: EvilFormData };
+
+      const result = transformRequest({}, { a: "1" }, "multipart/form-data");
+
+      assert.strictEqual(constructed, false);
+      assert.ok(!(result instanceof EvilFormData));
     });
   });
 });
